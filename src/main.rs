@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::ffi::{c_char, c_void, CStr};
 
+use ash::vk::{Format, PresentModeKHR, SurfaceFormatKHR};
 use ash::{ext::debug_utils, khr, vk, Device, Entry, Instance};
 
 use winit::application::ApplicationHandler;
@@ -34,7 +35,6 @@ struct VkContext
     device: Device,
     graphics_queue: vk::Queue,
     graphics_queue_family: u32,
-
 }
 
 impl VkContext
@@ -194,9 +194,9 @@ impl VkContext
                 |pd| 
                 {
                     if !Self::is_device_suitable(instance, surface, surface_loader, pd)
-                        {
-                            return None;
-                        }
+                    {
+                        return None;
+                    }
                     let family = Self::find_queue_family(instance, surface, surface_loader, pd)?;
                     return Some((pd, family));
                 })
@@ -266,10 +266,127 @@ fn debug_callback(severity: vk::DebugUtilsMessageSeverityFlagsEXT, msg_type: vk:
 // The application: window + context + (later) swapchain, pipeline, etc.
 // ---------------------------------------------------------------------------
 
+struct Swapchain
+{
+    loader: khr::swapchain::Device,
+    handle: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    image_views: Vec<vk::ImageView>
+}
+
+impl Swapchain
+{
+    fn new(context: &VkContext, window: &Window) -> Result<Self, Box<dyn Error>>
+    {
+        let surface_capabilities = unsafe { context.surface_loader.get_physical_device_surface_capabilities(context.physical_device, context.surface)? };   
+        let extent = Self::choose_swap_extent(&surface_capabilities, window);
+        let min_image_count: u32 = Self::choose_swap_min_image_count(&surface_capabilities);
+        
+        let available_formats = unsafe { context.surface_loader.get_physical_device_surface_formats(context.physical_device, context.surface)?};
+        let surface_format = Self::choose_swap_surface_format(&available_formats);
+
+        let available_present_modes = unsafe { context.surface_loader.get_physical_device_surface_present_modes(context.physical_device, context.surface)?};
+        let present_mode = Self::choose_swap_present_mode(&available_present_modes);
+
+        let create_info = vk::SwapchainCreateInfoKHR::default()
+            .surface(context.surface)
+            .min_image_count(min_image_count)
+            .image_format(surface_format.format)
+            .image_color_space(surface_format.color_space)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(surface_capabilities.current_transform)
+            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .present_mode(present_mode)
+            .clipped(true);
+
+        let loader = khr::swapchain::Device::new(&context.instance, &context.device);
+        let handle = unsafe { loader.create_swapchain(&create_info, None)? };
+        let images = unsafe { loader.get_swapchain_images(handle)? };
+
+        let image_views = images
+            .iter()
+            .map(|&image| {
+                let info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(surface_format.format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    });
+                unsafe { context.device.create_image_view(&info, None) }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        return Ok(Self { loader, handle, images, format: surface_format.format, extent, image_views });
+    }
+
+    fn choose_swap_extent(capabilities: &vk::SurfaceCapabilitiesKHR, window: &Window) -> vk::Extent2D
+    {
+        if capabilities.current_extent.width != u32::MAX
+        {
+            return capabilities.current_extent;
+        }
+
+        let size = window.inner_size();
+        return vk::Extent2D {
+            width: size.width.clamp(capabilities.min_image_extent.width, capabilities.max_image_extent.width),
+            height: size.height.clamp(capabilities.min_image_extent.height, capabilities.max_image_extent.height)}
+    }
+
+    fn choose_swap_surface_format(available_formats: &[vk::SurfaceFormatKHR]) -> SurfaceFormatKHR
+    {
+        return available_formats
+            .iter()
+            .copied()
+            .find(|f| f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .unwrap_or(available_formats[0]);
+    }
+
+    fn choose_swap_present_mode(available_present_modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR
+    {
+        return if available_present_modes.contains(&vk::PresentModeKHR::MAILBOX) {vk::PresentModeKHR::MAILBOX} else {vk::PresentModeKHR::FIFO};
+    }
+
+    fn choose_swap_min_image_count(surface_capabilities: &vk::SurfaceCapabilitiesKHR) -> u32
+    {
+        let mut min_img_count: u32 = 3.max(surface_capabilities.min_image_count);
+        if (surface_capabilities.max_image_count > 0) && (min_img_count > surface_capabilities.max_image_count)
+        {
+            min_img_count = surface_capabilities.max_image_count;
+        }
+
+        return min_img_count;
+    }
+
+    unsafe fn destroy(&mut self, device: &Device)
+    {
+        unsafe 
+        {
+            for &view in &self.image_views
+            {
+                device.destroy_image_view(view, None);
+            }
+            self.image_views.clear();
+
+            {self.loader.destroy_swapchain(self.handle, None)};
+        }
+    }
+}
+
 struct HelloTriangleApplication
 {
     // Fields drop in declaration order. The context destroys the surface, so
     // it must be dropped BEFORE the window. Keep `window` last.
+    swap_chain: Swapchain,
     context: VkContext,
     window: Window,
 }
@@ -288,7 +405,21 @@ impl HelloTriangleApplication
             window.window_handle()?.as_raw(),
         )?;
 
-        return Ok(Self { context, window });
+        let swap_chain = Swapchain::new(&context, &window)?;
+
+        return Ok(Self { swap_chain, context, window });
+    }
+}
+
+impl Drop for HelloTriangleApplication
+{
+    fn drop(&mut self)
+    {
+        unsafe
+        {
+            self.context.device.device_wait_idle().ok();
+            self.swap_chain.destroy(&self.context.device);
+        }
     }
 }
 
