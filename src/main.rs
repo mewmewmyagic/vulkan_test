@@ -1,7 +1,9 @@
 use std::error::Error;
 use std::ffi::{c_char, c_void, CStr};
+use std::path::Path;
+use std::fs;
+use std::io::Cursor;
 
-use ash::vk::{Format, PresentModeKHR, SurfaceFormatKHR};
 use ash::{ext::debug_utils, khr, vk, Device, Entry, Instance};
 
 use winit::application::ApplicationHandler;
@@ -20,13 +22,11 @@ const REQUIRED_DEVICE_EXTENSIONS: [&CStr; 1] = [khr::swapchain::NAME];
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
 
-// ---------------------------------------------------------------------------
-// VkContext: the long-lived objects every later step needs
-// ---------------------------------------------------------------------------
-
+const MAX_FRAMES_IN_FLIGHT: usize = 2;
+const BG_COLOR: [u8; 3 ] = [10, 52, 99];
 struct VkContext
 {
-    _entry: Entry, // kept alive so the loaded Vulkan library isn't unloaded
+    _entry: Entry,
     instance: Instance,
     debug_messenger: Option<(debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     surface_loader: khr::surface::Instance,
@@ -181,6 +181,7 @@ impl VkContext
 
         let supports_features = f11.shader_draw_parameters == vk::TRUE
             && f13.dynamic_rendering == vk::TRUE
+            && f13.synchronization2 == vk::TRUE
             && eds.extended_dynamic_state == vk::TRUE;
 
         return supports_1_3 && supports_graphics_and_present && supports_extensions && supports_features;
@@ -206,7 +207,9 @@ impl VkContext
     fn create_logical_device(instance: &Instance, physical_device: vk::PhysicalDevice, queue_family: u32) -> Result<(Device, vk::Queue), vk::Result>
     {
         let mut vulkan11_features = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
-        let mut vulkan13_features = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+        let mut vulkan13_features = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true);
         let mut extended_dynamic_state_features = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default()
@@ -261,10 +264,6 @@ fn debug_callback(severity: vk::DebugUtilsMessageSeverityFlagsEXT, msg_type: vk:
 
     return vk::FALSE;
 }
-
-// ---------------------------------------------------------------------------
-// The application: window + context + (later) swapchain, pipeline, etc.
-// ---------------------------------------------------------------------------
 
 struct Swapchain
 {
@@ -342,7 +341,7 @@ impl Swapchain
             height: size.height.clamp(capabilities.min_image_extent.height, capabilities.max_image_extent.height)}
     }
 
-    fn choose_swap_surface_format(available_formats: &[vk::SurfaceFormatKHR]) -> SurfaceFormatKHR
+    fn choose_swap_surface_format(available_formats: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR
     {
         return available_formats
             .iter()
@@ -382,10 +381,213 @@ impl Swapchain
     }
 }
 
+struct GraphicsPipeline
+{
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+impl GraphicsPipeline
+{
+    fn new(device: &Device, color_format: vk::Format, shader_path: impl AsRef<Path>) -> Result<Self, Box<dyn Error>>
+    {
+        let code = read_spirv(shader_path)?;
+        let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)? };
+
+        // One Slang module holds both entry points.
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(module)
+                .name(c"vertMain"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(module)
+                .name(c"fragMain"),
+        ];
+
+        // No vertex buffers yet: the triangle's positions live in the shader.
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+
+        // Viewport and scissor are dynamic, so only the counts are baked in.
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(false)
+            .rasterizer_discard_enable(false)
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::BACK)
+            .front_face(vk::FrontFace::CLOCKWISE)
+            .depth_bias_enable(false)
+            .line_width(1.0);
+
+        let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1)
+            .sample_shading_enable(false);
+
+        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(false)
+            .logic_op(vk::LogicOp::COPY)
+            .attachments(&blend_attachments);
+
+        let layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)? };
+
+        // Dynamic rendering: no render pass, the attachment formats go here instead.
+        let color_formats = [color_format];
+        let mut rendering_info = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+
+        let create_info = vk::GraphicsPipelineCreateInfo::default()
+            .push_next(&mut rendering_info)
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending)
+            .dynamic_state(&dynamic_state)
+            .layout(layout)
+            .render_pass(vk::RenderPass::null());
+
+        let result = unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[create_info], None) };
+
+        // The module is only needed while the pipeline is being created.
+        unsafe { device.destroy_shader_module(module, None) };
+
+        match result
+        {
+            Ok(pipelines) => Ok(Self { layout, pipeline: pipelines[0] }),
+            Err((_, err)) =>
+            {
+                unsafe { device.destroy_pipeline_layout(layout, None) };
+                Err(err.into())
+            }
+        }
+    }
+
+    unsafe fn destroy(&self, device: &Device)
+    {
+        unsafe
+        {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+        }
+    }
+}
+
+fn read_spirv(path: impl AsRef<Path>) -> Result<Vec<u32>, Box<dyn Error>>
+{
+    let path = path.as_ref();
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    return ash::util::read_spv(&mut Cursor::new(bytes))
+        .map_err(|e| format!("invalid SPIR-V in {}: {e}", path.display()).into());
+}
+
+struct Frames
+{
+    command_pool: vk::CommandPool,
+    command_buffers: Vec<vk::CommandBuffer>,   // one per frame in flight
+    present_complete: Vec<vk::Semaphore>,      // one per frame in flight: image acquired
+    in_flight: Vec<vk::Fence>,                 // one per frame in flight: CPU waits on this
+    render_finished: Vec<vk::Semaphore>,       // one per swapchain image: rendering done
+    current: usize,
+}
+
+impl Frames
+{
+    fn new(device: &Device, queue_family: u32, swapchain_image_count: usize) -> Result<Self, vk::Result>
+    {
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(queue_family);
+
+        let command_pool = unsafe { device.create_command_pool(&pool_info, None)? };
+
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(MAX_FRAMES_IN_FLIGHT as u32);
+
+        let command_buffers = unsafe { device.allocate_command_buffers(&alloc_info)? };
+
+        let semaphore_info = vk::SemaphoreCreateInfo::default();
+        // Start signaled so the very first wait_for_fences doesn't block forever.
+        let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+
+        let present_complete = (0..MAX_FRAMES_IN_FLIGHT)
+            .map(|_| unsafe { device.create_semaphore(&semaphore_info, None) })
+            .collect::<Result<Vec<_>, _>>()?;
+        let in_flight = (0..MAX_FRAMES_IN_FLIGHT)
+            .map(|_| unsafe {device.create_fence(&fence_info, None)})
+            .collect::<Result<Vec<_>, _>>()?;
+        let render_finished = (0..swapchain_image_count)
+            .map(|_| unsafe { device.create_semaphore(&semaphore_info, None) })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        return Ok(Self { command_pool, command_buffers, present_complete, in_flight, render_finished, current: 0 });
+    }
+
+    unsafe fn destroy(&self, device: &Device)
+    {
+        unsafe
+        {
+            for &s in self.present_complete.iter().chain(&self.render_finished)
+            {
+                device.destroy_semaphore(s, None);
+            }
+            for &f in &self.in_flight
+            {
+                device.destroy_fence(f, None);
+            }
+            device.destroy_command_pool(self.command_pool, None); // also frees the command buffers
+        }
+    }
+}
+
+/// Records a layout transition for a color image using synchronization2.
+fn transition_image(
+    device: &Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    (src_stage, src_access): (vk::PipelineStageFlags2, vk::AccessFlags2),
+    (dst_stage, dst_access): (vk::PipelineStageFlags2, vk::AccessFlags2),
+)
+{
+    let barriers = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })];
+    let dependency_info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+    unsafe { device.cmd_pipeline_barrier2(cmd, &dependency_info) };
+}
 struct HelloTriangleApplication
 {
-    // Fields drop in declaration order. The context destroys the surface, so
-    // it must be dropped BEFORE the window. Keep `window` last.
+    frames: Frames,
+    pipeline: GraphicsPipeline,
     swap_chain: Swapchain,
     context: VkContext,
     window: Window,
@@ -401,13 +603,132 @@ impl HelloTriangleApplication
                 .with_inner_size(dpi::LogicalSize::new(WIDTH, HEIGHT)))?;
 
         let context = VkContext::new(
+            //these two implement copy so its fine
             event_loop.display_handle()?.as_raw(),
             window.window_handle()?.as_raw(),
         )?;
 
         let swap_chain = Swapchain::new(&context, &window)?;
 
-        return Ok(Self { swap_chain, context, window });
+        let pipeline = GraphicsPipeline::new(&context.device, swap_chain.format, "shaders/slang.spv")?;
+
+        let frames = Frames::new(&context.device, context.graphics_queue_family, swap_chain.images.len())?;
+
+        return Ok(Self { frames, pipeline, swap_chain, context, window });
+    }
+
+    fn record_command_buffer(&self, cmd: vk::CommandBuffer, image_index: usize) -> Result<(), vk::Result>
+    {
+        let device = &self.context.device;
+        let image = self.swap_chain.images[image_index];
+        let view = self.swap_chain.image_views[image_index];
+        let extent = self.swap_chain.extent;
+
+        unsafe { device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())? };
+
+        // UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL
+        transition_image(
+            device, cmd, image,
+            vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::empty()),
+            (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+        );
+
+        let color = normalize_rgb(&BG_COLOR);
+        let color_attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [color[0], color[1], color[2], 1.0] } })];
+
+        let rendering_info = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent })
+            .layer_count(1)
+            .color_attachments(&color_attachments);
+
+        unsafe
+        {
+            device.cmd_begin_rendering(cmd, &rendering_info);
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline.pipeline);
+            device.cmd_set_viewport(cmd, 0, &[vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: extent.width as f32,
+                height: extent.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }]);
+            device.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent }]);
+            device.cmd_draw(cmd, 3, 1, 0, 0);
+            device.cmd_end_rendering(cmd);
+        }
+
+        // COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC_KHR
+        transition_image(
+            device, cmd, image,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR,
+            (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+            (vk::PipelineStageFlags2::BOTTOM_OF_PIPE, vk::AccessFlags2::empty()),
+        );
+
+        unsafe { device.end_command_buffer(cmd) }
+    }
+
+    fn draw_frame(&mut self) -> Result<(), Box<dyn Error>>
+    {
+        let device = &self.context.device;
+        let queue = self.context.graphics_queue;
+        let frame = self.frames.current;
+
+        let fence = self.frames.in_flight[frame];
+        let image_available = self.frames.present_complete[frame];
+        let cmd = self.frames.command_buffers[frame];
+
+        let image_index: u32 = unsafe
+        {
+            // Wait until the GPU is done with the last use of this frame's resources.
+            device.wait_for_fences(&[fence], true, u64::MAX)?;
+
+            let (image_index, _suboptimal) = self.swap_chain.loader.acquire_next_image(
+                self.swap_chain.handle, u64::MAX, image_available, vk::Fence::null())?;
+
+            // Only reset the fence once we know we're actually going to submit.
+            device.reset_fences(&[fence])?;
+            device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+
+            image_index
+        };
+
+        self.record_command_buffer(cmd, image_index as usize)?;
+
+        let render_finished = self.frames.render_finished[image_index as usize];
+        let wait_semaphores = [image_available];
+        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+        let command_buffers = [cmd];
+        let signal_semaphores = [render_finished];
+
+        let submit_info = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_semaphores)
+            .wait_dst_stage_mask(&wait_stages)
+            .command_buffers(&command_buffers)
+            .signal_semaphores(&signal_semaphores);
+
+        let swapchains = [self.swap_chain.handle];
+        let image_indices = [image_index];
+        let present_info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&signal_semaphores)
+            .swapchains(&swapchains)
+            .image_indices(&image_indices);
+
+        unsafe
+        {
+            device.queue_submit(queue, &[submit_info], fence)?;
+            self.swap_chain.loader.queue_present(queue, &present_info)?;
+        }
+
+        self.frames.current = (frame + 1) % MAX_FRAMES_IN_FLIGHT;
+        return Ok(());
     }
 }
 
@@ -418,15 +739,18 @@ impl Drop for HelloTriangleApplication
         unsafe
         {
             self.context.device.device_wait_idle().ok();
+            self.frames.destroy(&self.context.device);
+            self.pipeline.destroy(&self.context.device);
             self.swap_chain.destroy(&self.context.device);
         }
     }
 }
 
-// No Drop impl needed yet. Once you add things created from the device
-// (swapchain, pipeline, buffers...), add `impl Drop for HelloTriangleApplication`
-// that calls device_wait_idle and destroys them. It runs before the fields
-// drop, so the device is still alive at that point.
+fn normalize_rgb(val: &[u8; 3]) -> [f32; 3]
+{
+    let val = *val;
+    return val.map(|x| x as f32 / 255.0);
+}
 
 struct App
 {
@@ -439,7 +763,9 @@ impl ApplicationHandler for App
     {
         if self.vk.is_none()
         {
-            self.vk = Some(HelloTriangleApplication::new(event_loop).unwrap());
+            let app = HelloTriangleApplication::new(event_loop).unwrap();
+            app.window.request_redraw(); // kick off the redraw loop
+            self.vk = Some(app);
         }
     }
 
@@ -454,8 +780,14 @@ impl ApplicationHandler for App
             },
             WindowEvent::RedrawRequested =>
             {
-                if let Some(vk) = &self.vk
+                if let Some(vk) = &mut self.vk
                 {
+                    if let Err(e) = vk.draw_frame()
+                    {
+                        eprintln!("draw_frame failed: {e}");
+                        event_loop.exit();
+                        return;
+                    }
                     vk.window.request_redraw();
                 }
             },
@@ -471,5 +803,7 @@ fn main() -> Result<(), Box<dyn Error>>
     let mut app = App { vk: None };
     event_loop.run_app(&mut app)?;
 
-    return Ok(());
+    return Ok(())
 }
+
+//fuck  
