@@ -6,4 +6,9 @@ edition = "2024"
 [dependencies]
 ash = "0.38.0"
 ash-window = "0.13.0"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+egui = "0.33"
+egui-ash-renderer = { version = "0.11", features = ["dynamic-rendering"] }
+egui-winit = "0.33"
+glam = { version = "0.34.3", features = ["bytemuck"] }
 winit = "0.30.13"

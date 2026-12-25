@@ -1,31 +1,41 @@
-static float2 positions[3] = float2[](
-    float2(0.5, -0.5),
-    float2(0.5, 0.5),
-    float2(-0.5, 0.5)
-);
+struct UniformBuffer {
+    float4x4 model;
+    float4x4 view;
+    float4x4 proj;
+};
+ConstantBuffer<UniformBuffer> ubo;
 
-static float3 colors[3] = float3[](
-    float3(1.0, 0.0, 0.0),
-    float3(0.0, 1.0, 0.0),
-    float3(0.0, 0.0, 1.0)
-);
+struct VSInput {
+    float2 in_position;
+    float3 in_color;      // no longer used, can stay for now
+}
 
-struct VertexOutput {
-    float3 color;
+
+struct VSOutput {
     float4 sv_position : SV_Position;
+    float2 uv;
 };
 
 [shader("vertex")]
-VertexOutput vertMain(uint vid : SV_VertexID) {
-    VertexOutput output;
-    output.sv_position = float4(positions[vid], 0.0, 1.0);
-    output.color = colors[vid];
+VSOutput vertMain(VSInput input) {
+    VSOutput output;
+    float4 model = mul(ubo.model, float4(input.in_position, 0.0, 1.0));
+    output.sv_position = mul(ubo.proj, mul(ubo.view, model));
+    output.uv = float2(model.x + 0.5, model.y + 0.5);   // -0.5..0.5  ->  0..1
     return output;
 }
 
 [shader("fragment")]
-float4 fragMain(VertexOutput inVert) : SV_Target
+float4 fragMain(VSOutput inVert) : SV_Target
 {
-    float3 color = inVert.color;
-    return float4(color * 2, 1.0);
+    float3 topLeft     = float3(1.0, 1.0, 0.0);   // yellow
+    float3 topRight    = float3(0.0, 1.0, 1.0);   // cyan
+    float3 bottomLeft  = float3(1.0, 0.0, 0.0);   // red
+    float3 bottomRight = float3(0.0, 0.0, 1.0);   // blue
+
+    float3 top    = lerp(topLeft,    topRight,    inVert.uv.x);
+    float3 bottom = lerp(bottomLeft, bottomRight, inVert.uv.x);
+    float3 color  = lerp(top, bottom, inVert.uv.y);
+
+    return float4(color, 1.0);
 }
