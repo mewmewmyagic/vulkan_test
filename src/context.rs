@@ -6,6 +6,7 @@ use ash::{ext::debug_utils, khr, vk, Device, Entry, Instance};
 use winit::raw_window_handle::{
     RawDisplayHandle, RawWindowHandle,
 };
+use winit::window::{Window};
 
 const ENABLE_VALIDATION_LAYERS: bool = cfg!(debug_assertions);
 const VALIDATION_LAYERS: [&CStr; 1] = [c"VK_LAYER_KHRONOS_validation"];
@@ -15,8 +16,8 @@ const REQUIRED_DEVICE_EXTENSIONS: [&CStr; 1] = [khr::swapchain::NAME];
 pub struct VkContext
 {
     _entry: Entry,
-    pub instance: Instance,
     debug_messenger: Option<(debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    pub instance: Instance,
     pub surface_loader: khr::surface::Instance,
     pub surface: vk::SurfaceKHR,
     pub physical_device: vk::PhysicalDevice,
@@ -205,6 +206,7 @@ impl VkContext
 
     fn create_logical_device(instance: &Instance, physical_device: vk::PhysicalDevice, queue_family: u32) -> Result<(Device, vk::Queue), vk::Result>
     {
+        let core_features = vk::PhysicalDeviceFeatures::default().fill_mode_non_solid(true);
         let mut vulkan11_features = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut vulkan13_features = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
@@ -212,6 +214,7 @@ impl VkContext
         let mut extended_dynamic_state_features = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default()
+            .features(core_features)
             .push_next(&mut vulkan11_features)
             .push_next(&mut vulkan13_features)
             .push_next(&mut extended_dynamic_state_features);
@@ -258,8 +261,153 @@ fn debug_callback(severity: vk::DebugUtilsMessageSeverityFlagsEXT, msg_type: vk:
     if severity == vk::DebugUtilsMessageSeverityFlagsEXT::ERROR || severity == vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
     {
         let message = unsafe { CStr::from_ptr((*p_callback_data).p_message) }.to_string_lossy();
-        eprintln!("validation layer: type {:?} msg {}", msg_type, message);
+        eprintln!("Validation layer\nType: {:?}\nMessage: {}", msg_type, message);
     }
 
     return vk::FALSE;
+}
+
+
+pub struct Swapchain
+{
+    device: Device,
+    pub loader: khr::swapchain::Device,
+    pub handle: vk::SwapchainKHR,
+    pub images: Vec<vk::Image>,
+    pub format: vk::Format,
+    pub extent: vk::Extent2D,
+    pub image_views: Vec<vk::ImageView>,
+    pub render_finished: Vec<vk::Semaphore>
+}
+
+impl Swapchain
+{
+    pub fn new(context: &VkContext, window: &Window, old_swapchain: vk::SwapchainKHR) -> Result<Self, Box<dyn Error>>
+    {
+        let surface_capabilities = unsafe { context.surface_loader.get_physical_device_surface_capabilities(context.physical_device, context.surface)? };
+        let extent = Self::choose_swap_extent(&surface_capabilities, window);
+        let min_image_count: u32 = Self::choose_swap_min_image_count(&surface_capabilities);
+
+        let available_formats = unsafe { context.surface_loader.get_physical_device_surface_formats(context.physical_device, context.surface)? };
+        let surface_format = Self::choose_swap_surface_format(&available_formats);
+
+        let available_present_modes = unsafe { context.surface_loader.get_physical_device_surface_present_modes(context.physical_device, context.surface)? };
+        let present_mode = Self::choose_swap_present_mode(&available_present_modes);
+
+        let create_info = vk::SwapchainCreateInfoKHR::default()
+            .surface(context.surface)
+            .min_image_count(min_image_count)
+            .image_format(surface_format.format)
+            .image_color_space(surface_format.color_space)
+            .image_extent(extent)
+            .image_array_layers(1   )
+            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(surface_capabilities.current_transform)
+            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .present_mode(present_mode)
+            .clipped(true)
+            .old_swapchain(old_swapchain);
+
+        let loader = khr::swapchain::Device::new(&context.instance, &context.device);
+        let handle = unsafe { loader.create_swapchain(&create_info, None)? };
+
+        let mut swapchain = Self
+        {
+            device: context.device.clone(),
+            loader,
+            handle,
+            images: Vec::new(),
+            format: surface_format.format,
+            extent,
+            image_views: Vec::new(),
+            render_finished: Vec::new(),
+        };
+
+        swapchain.images = unsafe { swapchain.loader.get_swapchain_images(handle)? };
+
+        for &image in &swapchain.images
+        {
+            let info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(surface_format.format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            let view = unsafe { context.device.create_image_view(&info, None)? };
+            swapchain.image_views.push(view);
+        }
+
+        let semaphore_info = vk::SemaphoreCreateInfo::default();
+        for _ in 0..swapchain.images.len()
+        {
+            let semaphore = unsafe { context.device.create_semaphore(&semaphore_info, None)? };
+            swapchain.render_finished.push(semaphore);
+        }
+
+        return Ok(swapchain);
+    }
+
+    fn choose_swap_extent(capabilities: &vk::SurfaceCapabilitiesKHR, window: &Window) -> vk::Extent2D
+    {
+        if capabilities.current_extent.width != u32::MAX
+        {
+            return capabilities.current_extent;
+        }
+
+        let size = window.inner_size();
+        return vk::Extent2D {
+            width: size.width.clamp(capabilities.min_image_extent.width, capabilities.max_image_extent.width),
+            height: size.height.clamp(capabilities.min_image_extent.height, capabilities.max_image_extent.height)
+        }
+    }
+
+    fn choose_swap_surface_format(available_formats: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR
+    {
+        return available_formats
+            .iter()
+            .copied()
+            .find(|f| f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .unwrap_or(available_formats[0]);
+    }
+
+    fn choose_swap_present_mode(available_present_modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR
+    {
+        return if available_present_modes.contains(&vk::PresentModeKHR::MAILBOX) {vk::PresentModeKHR::MAILBOX} else {vk::PresentModeKHR::FIFO};
+    }
+
+    fn choose_swap_min_image_count(surface_capabilities: &vk::SurfaceCapabilitiesKHR) -> u32
+    {
+        let mut min_img_count: u32 = 3.max(surface_capabilities.min_image_count);
+        if (surface_capabilities.max_image_count > 0) && (min_img_count > surface_capabilities.max_image_count)
+        {
+            min_img_count = surface_capabilities.max_image_count;
+        }
+
+        return min_img_count;
+    }
+}
+
+impl Drop for Swapchain
+{
+    fn drop(&mut self)
+    {
+        unsafe
+        {
+            for &s in &self.render_finished
+            {
+                self.device.destroy_semaphore(s, None);
+            }
+            for &view in &self.image_views
+            {
+                self.device.destroy_image_view(view, None);
+            }
+            self.loader.destroy_swapchain(self.handle, None);
+        }
+    }
 }

@@ -1,6 +1,12 @@
 mod context;
-use context::VkContext as VkContext;
+use context::VkContext;
+use context::Swapchain;
 
+mod camera;
+use camera::Camera;
+use egui::Key;
+
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::Path;
 use std::fs;
@@ -14,12 +20,16 @@ use ash::{khr, vk, Device};
 
 use winit::application::ApplicationHandler;
 use winit::dpi;
-use winit::event::WindowEvent;
+use winit::event::{KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::raw_window_handle::{
     HasDisplayHandle, HasWindowHandle
 };
 use winit::window::{Window, WindowId};
+use winit::event::{ElementState};
+use winit::keyboard::{KeyCode, PhysicalKey};
+
+static mut wire_frame_mode: bool = false;
 
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
@@ -27,169 +37,42 @@ const HEIGHT: u32 = 600;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
 const BG_COLOR: [u8; 3] = [10, 52, 99];
 
-const VERTICES: [Vertex; 4] = [
-    Vertex { pos: Vec2::new( -0.5, -0.5), color: Vec3::new(1.0, 0.0, 0.0) },
-    Vertex { pos: Vec2::new( 0.5,  -0.5), color: Vec3::new(0.0, 1.0, 0.0) },
-    Vertex { pos: Vec2::new( 0.5, 0.5), color: Vec3::new(0.0, 0.0, 1.0) },
-    Vertex { pos: Vec2::new(-0.5,  0.5), color: Vec3::new(0.0, 0.0, 0.0) },
+const VERTICES: [Vertex; 8] = [
+    Vertex { pos: Vec3::new( -0.5, -0.5, 0.0), color: Vec3::new(1.0, 0.0, 0.0) },
+    Vertex { pos: Vec3::new( 0.5,  -0.5, 0.0), color: Vec3::new(0.0, 1.0, 0.0) },
+    Vertex { pos: Vec3::new( 0.5, 0.5, 0.0), color: Vec3::new(0.0, 0.0, 1.0) },
+    Vertex { pos: Vec3::new(-0.5,  0.5, 0.0), color: Vec3::new(0.0, 0.0, 0.0) },
+    Vertex { pos: Vec3::new( -0.5, -0.5, 1.0), color: Vec3::new(1.0, 0.0, 0.0) },
+    Vertex { pos: Vec3::new( 0.5,  -0.5, 1.0), color: Vec3::new(0.0, 1.0, 0.0) },
+    Vertex { pos: Vec3::new( 0.5, 0.5, 1.0), color: Vec3::new(0.0, 0.0, 1.0) },
+    Vertex { pos: Vec3::new(-0.5,  0.5, 1.0), color: Vec3::new(0.0, 0.0, 0.0) },
 ];
 
-const INDICES: [u16; 6] = [
-    0, 1, 2, 2, 3, 0
+const INDICES: [u16; 36] = [
+    // Front (z = 0)
+    0, 1, 2,
+    2, 3, 0,
+
+    // Back (z = 0.5)
+    4, 6, 5,
+    6, 4, 7,
+
+    // Bottom (y = -0.5)
+    0, 4, 5,
+    5, 1, 0,
+
+    // Top (y = 0.5)
+    3, 2, 6,
+    6, 7, 3,
+
+    // Left (x = -0.5)
+    0, 3, 7,
+    7, 4, 0,
+
+    // Right (x = 0.5)
+    1, 5, 6,
+    6, 2, 1,
 ];
-
-struct Swapchain
-{
-    device: Device,
-    loader: khr::swapchain::Device,
-    handle: vk::SwapchainKHR,
-    images: Vec<vk::Image>,
-    format: vk::Format,
-    extent: vk::Extent2D,
-    image_views: Vec<vk::ImageView>,
-    render_finished: Vec<vk::Semaphore>
-}
-
-impl Swapchain
-{
-    fn new(context: &VkContext, window: &Window, old_swapchain: vk::SwapchainKHR) -> Result<Self, Box<dyn Error>>
-    {
-        let surface_capabilities = unsafe { context.surface_loader.get_physical_device_surface_capabilities(context.physical_device, context.surface)? };
-        let extent = Self::choose_swap_extent(&surface_capabilities, window);
-        let min_image_count: u32 = Self::choose_swap_min_image_count(&surface_capabilities);
-
-        let available_formats = unsafe { context.surface_loader.get_physical_device_surface_formats(context.physical_device, context.surface)? };
-        let surface_format = Self::choose_swap_surface_format(&available_formats);
-
-        let available_present_modes = unsafe { context.surface_loader.get_physical_device_surface_present_modes(context.physical_device, context.surface)? };
-        let present_mode = Self::choose_swap_present_mode(&available_present_modes);
-
-        let create_info = vk::SwapchainCreateInfoKHR::default()
-            .surface(context.surface)
-            .min_image_count(min_image_count)
-            .image_format(surface_format.format)
-            .image_color_space(surface_format.color_space)
-            .image_extent(extent)
-            .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(surface_capabilities.current_transform)
-            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-            .present_mode(present_mode)
-            .clipped(true)
-            .old_swapchain(old_swapchain);
-
-        let loader = khr::swapchain::Device::new(&context.instance, &context.device);
-        let handle = unsafe { loader.create_swapchain(&create_info, None)? };
-
-
-        let mut swapchain = Self
-        {
-            device: context.device.clone(),
-            loader,
-            handle,
-            images: Vec::new(),
-            format: surface_format.format,
-            extent,
-            image_views: Vec::new(),
-            render_finished: Vec::new(),
-        };
-
-        swapchain.images = unsafe { swapchain.loader.get_swapchain_images(handle)? };
-
-        for &image in &swapchain.images
-        {
-            let info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(surface_format.format)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            let view = unsafe { context.device.create_image_view(&info, None)? };
-            swapchain.image_views.push(view);
-        }
-
-        let semaphore_info = vk::SemaphoreCreateInfo::default();
-        for _ in 0..swapchain.images.len()
-        {
-            let semaphore = unsafe { context.device.create_semaphore(&semaphore_info, None)? };
-            swapchain.render_finished.push(semaphore);
-        }
-
-        return Ok(swapchain);
-    }
-
-    fn choose_swap_extent(capabilities: &vk::SurfaceCapabilitiesKHR, window: &Window) -> vk::Extent2D
-    {
-        if capabilities.current_extent.width != u32::MAX
-        {
-            return capabilities.current_extent;
-        }
-
-        let size = window.inner_size();
-        return vk::Extent2D {
-            width: size.width.clamp(capabilities.min_image_extent.width, capabilities.max_image_extent.width),
-            height: size.height.clamp(capabilities.min_image_extent.height, capabilities.max_image_extent.height)}
-    }
-
-    fn choose_swap_surface_format(available_formats: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR
-    {
-        return available_formats
-            .iter()
-            .copied()
-            .find(|f| f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
-            .unwrap_or(available_formats[0]);
-    }
-
-    fn choose_swap_present_mode(available_present_modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR
-    {
-        return if available_present_modes.contains(&vk::PresentModeKHR::MAILBOX) {vk::PresentModeKHR::MAILBOX} else {vk::PresentModeKHR::FIFO};
-    }
-
-    fn choose_swap_min_image_count(surface_capabilities: &vk::SurfaceCapabilitiesKHR) -> u32
-    {
-        let mut min_img_count: u32 = 3.max(surface_capabilities.min_image_count);
-        if (surface_capabilities.max_image_count > 0) && (min_img_count > surface_capabilities.max_image_count)
-        {
-            min_img_count = surface_capabilities.max_image_count;
-        }
-
-        return min_img_count;
-    }
-}
-
-impl Drop for Swapchain
-{
-    fn drop(&mut self)
-    {
-        unsafe
-        {
-            for &s in &self.render_finished
-            {
-                self.device.destroy_semaphore(s, None);
-            }
-            for &view in &self.image_views
-            {
-                self.device.destroy_image_view(view, None);
-            }
-            self.loader.destroy_swapchain(self.handle, None);
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-struct UniformBufferObject
-{
-    model: glam::Mat4,
-    view: glam::Mat4,
-    proj: glam::Mat4
-}
 
 struct GraphicsPipeline
 {
@@ -222,12 +105,14 @@ impl GraphicsPipeline
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&binding_descriptions)
             .vertex_attribute_descriptions(&attribute_descriptions);
+
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
 
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
+
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
@@ -235,7 +120,7 @@ impl GraphicsPipeline
             .depth_clamp_enable(false)
             .rasterizer_discard_enable(false)
             .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
+            .cull_mode(vk::CullModeFlags::BACK)
             .front_face(vk::FrontFace::CLOCKWISE)
             .depth_bias_enable(false)
             .line_width(1.0);
@@ -310,6 +195,127 @@ impl Drop for GraphicsPipeline
     }
 }
 
+struct WireFramePipeline
+{
+    device: Device,
+    descriptor_set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+impl WireFramePipeline
+{
+    fn new(device: &Device, color_format: vk::Format, shader_path: impl AsRef<Path>) -> Result<Self, Box<dyn Error>>
+    {
+        let shader_code = read_spirv(shader_path)?;
+        let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader_code), None)? };
+
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(module)
+                .name(c"vertMain"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(module)
+                .name(c"fragMain"),
+        ];
+
+        let binding_descriptions = [Vertex::get_binding_description()];
+        let attribute_descriptions = Vertex::get_attribute_descriptions();
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&binding_descriptions)
+            .vertex_attribute_descriptions(&attribute_descriptions);
+
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(false)
+            .rasterizer_discard_enable(false)
+            .polygon_mode(vk::PolygonMode::LINE)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::CLOCKWISE)
+            .depth_bias_enable(false)
+            .line_width(1.0);
+
+        let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1)
+            .sample_shading_enable(false);
+
+        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(false)
+            .logic_op(vk::LogicOp::COPY)
+            .attachments(&blend_attachments);
+
+        let ubo_layout_binding = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX)];
+        let ubo_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&ubo_layout_binding);
+        let ubo_set_layout = [unsafe {device.create_descriptor_set_layout(&ubo_layout_info, None)?}];
+
+        let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&ubo_set_layout);
+        let layout = unsafe { device.create_pipeline_layout(&pipeline_layout_info, None)? };
+
+        // Dynamic rendering: no render pass, the attachment formats go here instead.
+        let color_formats = [color_format];
+        let mut rendering_info = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+
+        let create_info = vk::GraphicsPipelineCreateInfo::default()
+            .push_next(&mut rendering_info)
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending)
+            .dynamic_state(&dynamic_state)
+            .layout(layout)
+            .render_pass(vk::RenderPass::null());
+
+        let result = unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[create_info], None) };
+
+        // The module is only needed while the pipeline is being created.
+        unsafe { device.destroy_shader_module(module, None) };
+
+        match result
+        {
+            Ok(pipelines) => Ok(Self { device: device.clone(), descriptor_set_layout: ubo_set_layout[0], layout, pipeline: pipelines[0] }),
+            Err((_, err)) =>
+            {
+                unsafe { device.destroy_pipeline_layout(layout, None) };
+                Err(err.into())
+            }
+        }
+    }
+}
+
+impl Drop for WireFramePipeline
+{
+    fn drop(&mut self)
+    {
+        unsafe
+        {
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+        }
+    }
+}
+
 
 struct Frames
 {
@@ -332,8 +338,7 @@ impl Frames
         let command_pool = unsafe { device.create_command_pool(&pool_info, None)? };
 
         // Same trick as Swapchain: once the struct exists, Drop handles partial failure.
-        let mut frames = Self
-        {
+        let mut frames = Self {
             device: device.clone(),
             command_pool,
             command_buffers: Vec::new(),
@@ -426,8 +431,7 @@ impl GenericBuffer
     {
         assert!(bytes.len() as vk::DeviceSize <= self.size, "write larger than buffer");
 
-        unsafe
-        {
+        unsafe {
             let data_staging = self.device.map_memory(self.memory, 0, bytes.len() as vk::DeviceSize, vk::MemoryMapFlags::empty())?;
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_staging as *mut u8, bytes.len());
             self.device.unmap_memory(self.memory);
@@ -445,8 +449,7 @@ impl GenericBuffer
 
         let cmd = unsafe {device.allocate_command_buffers(&alloc_info)?}[0];
 
-        let result: Result<(), vk::Result> = (|| unsafe
-        {
+        let result: Result<(), vk::Result> = (|| unsafe {
             let begin_info = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             device.begin_command_buffer(cmd, &begin_info)?;
@@ -471,8 +474,7 @@ impl Drop for GenericBuffer
 {
     fn drop(&mut self)
     {
-        unsafe
-        {
+        unsafe {
             self.device.destroy_buffer(self.buffer, None);
             self.device.free_memory(self.memory, None);
         }
@@ -489,7 +491,9 @@ struct Renderer
     index_buffer: GenericBuffer,
     frames: Frames,
     pipeline: GraphicsPipeline,
+    pipeline2: WireFramePipeline,
     swapchain: Swapchain,
+    camera: Camera,
     context: VkContext,
 }
 
@@ -502,8 +506,11 @@ impl Renderer
             window.window_handle()?.as_raw(),
         )?;
 
+        let camera = Camera::new();
+
         let swapchain = Swapchain::new(&context, window, vk::SwapchainKHR::null())?;
         let pipeline = GraphicsPipeline::new(&context.device, swapchain.format, "shaders/slang.spv")?;
+        let pipeline2 = WireFramePipeline::new(&context.device, swapchain.format, "shaders/slang.spv")?;
         let frames = Frames::new(&context.device, context.graphics_queue_family)?;
 
         let vertex_data: &[u8] = bytemuck::cast_slice(&VERTICES);
@@ -535,7 +542,6 @@ impl Renderer
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
             .set_layouts(&layouts);
-
         let descriptor_sets = unsafe { context.device.allocate_descriptor_sets(&alloc_info)? };
 
         for i in 0..MAX_FRAMES_IN_FLIGHT
@@ -557,11 +563,12 @@ impl Renderer
 
         let start_time = time::Instant::now();
 
-        return Ok(Self { start_time, descriptor_sets, descriptor_pool, uniform_buffers, vertex_buffer, index_buffer, frames, pipeline, swapchain, context });
+        return Ok(Self { start_time, descriptor_sets, descriptor_pool, uniform_buffers, vertex_buffer, index_buffer, frames, pipeline, pipeline2, swapchain, camera, context });
     }
 
     fn record_command_buffer(&self, cmd: vk::CommandBuffer, image_index: usize) -> Result<(), vk::Result>
     {
+        //fucking boulerplate
         let device = &self.context.device;
         let image = self.swapchain.images[image_index];
         let view = self.swapchain.image_views[image_index];
@@ -570,13 +577,14 @@ impl Renderer
         unsafe { device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())? };
 
         // UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL
-        transition_image(
+        Self::transition_image(
             device, cmd, image,
             vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::empty()),
             (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
         );
 
+        //retarded color bullshit that doesnt matter
         let color = normalize_rgb(&BG_COLOR);
         let color_attachments = [vk::RenderingAttachmentInfo::default()
             .image_view(view)
@@ -585,15 +593,26 @@ impl Renderer
             .store_op(vk::AttachmentStoreOp::STORE)
             .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [color[0], color[1], color[2], 1.0] } })];
 
+
+        //makes the background
         let rendering_info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent })
+            //dont set this shit to not 1 you mongoloid
             .layer_count(1)
             .color_attachments(&color_attachments);
 
         unsafe
         {
             device.cmd_begin_rendering(cmd, &rendering_info);
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline.pipeline);
+
+            if (!wire_frame_mode)
+            {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline.pipeline);
+            }
+            else
+            {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline2.pipeline);
+            }
 
             device.cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer.buffer], &[0]);
             device.cmd_bind_index_buffer(cmd, self.index_buffer.buffer, 0, vk::IndexType::UINT16);
@@ -609,18 +628,18 @@ impl Renderer
             device.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent }]);
 
             device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline.layout, 0, &[self.descriptor_sets[self.frames.current]], &[]);
-
             device.cmd_draw_indexed(cmd, INDICES.len() as u32, 1, 0, 0, 0);
-            device.cmd_end_rendering(cmd);
-        }
 
-        // COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC_KHR
-        transition_image(
-            device, cmd, image,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR,
-            (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
-            (vk::PipelineStageFlags2::BOTTOM_OF_PIPE, vk::AccessFlags2::empty()),
-        );
+            device.cmd_end_rendering(cmd);
+
+            // COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC_KHR
+            Self::transition_image(
+                device, cmd, image,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR,
+                (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+                (vk::PipelineStageFlags2::BOTTOM_OF_PIPE, vk::AccessFlags2::empty()),
+            );
+        }
 
         return unsafe { device.end_command_buffer(cmd) };
     }
@@ -659,17 +678,19 @@ impl Renderer
         let signal_semaphores = [render_finished];
 
         let time = self.start_time.elapsed().as_secs_f32();
+        //creates ubo
         let ubo = UniformBufferObject
         {
             model: glam::Mat4::from_rotation_z(time * 90f32.to_radians()),
-            view: glam::camera::rh::view::look_at_mat4(Vec3::new(2.0, 2.0, 2.0), Vec3::ZERO, Vec3::Z),
+            view: self.camera.get_view_matrix(),
             proj: glam::camera::rh::proj::directx::perspective(
                 45f32.to_radians(),
                 self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32,
                 0.1,
-                10.0,
+                100.0,
             ),
         };
+        //copies ubo into our ubo
         self.uniform_buffers[frame].write(bytemuck::bytes_of(&ubo))?;
 
         let submit_info = vk::SubmitInfo::default()
@@ -728,14 +749,46 @@ impl Renderer
 
     }
 
+    fn transition_image(
+        device: &Device,
+        cmd: vk::CommandBuffer,
+        image: vk::Image,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        (src_stage, src_access): (vk::PipelineStageFlags2, vk::AccessFlags2),
+        (dst_stage, dst_access): (vk::PipelineStageFlags2, vk::AccessFlags2),
+    )
+    {
+        let barriers = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access)
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+
+        let dependency_info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+        unsafe { device.cmd_pipeline_barrier2(cmd, &dependency_info) };
+    }
+
     fn recreate_swapchain(&mut self, window: &Window) -> Result<(), Box<dyn Error>>
     {
         let size = window.inner_size();
-
         if size.height == 0 || size.width == 0
         {
             return Ok(());
         }
+
         unsafe { self.context.device.device_wait_idle()? };
 
         self.swapchain = Swapchain::new(&self.context, window, self.swapchain.handle)?;
@@ -755,57 +808,21 @@ impl Drop for Renderer
     }
 }
 
-
-fn transition_image(
-    device: &Device,
-    cmd: vk::CommandBuffer,
-    image: vk::Image,
-    old_layout: vk::ImageLayout,
-    new_layout: vk::ImageLayout,
-    (src_stage, src_access): (vk::PipelineStageFlags2, vk::AccessFlags2),
-    (dst_stage, dst_access): (vk::PipelineStageFlags2, vk::AccessFlags2),
-)
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct UniformBufferObject
 {
-    let barriers = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(src_stage)
-        .src_access_mask(src_access)
-        .dst_stage_mask(dst_stage)
-        .dst_access_mask(dst_access)
-        .old_layout(old_layout)
-        .new_layout(new_layout)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image)
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        })];
-    let dependency_info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
-    unsafe { device.cmd_pipeline_barrier2(cmd, &dependency_info) };
+    model: glam::Mat4,
+    view: glam::Mat4,
+    proj: glam::Mat4
 }
 
-fn read_spirv(path: impl AsRef<Path>) -> Result<Vec<u32>, Box<dyn Error>>
-{
-    let path = path.as_ref();
-    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    return ash::util::read_spv(&mut Cursor::new(bytes))
-        .map_err(|e| format!("invalid SPIR-V in {}: {e}", path.display()).into());
-}
-
-fn normalize_rgb(val: &[u8; 3]) -> [f32; 3]
-{
-    let val = *val;
-    return val.map(|x| x as f32 / 255.0);
-}
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex
 {
-    pos: glam::Vec2,
+    pos: glam::Vec3,
     color: glam::Vec3
 }
 
@@ -826,7 +843,7 @@ impl Vertex
             vk::VertexInputAttributeDescription::default()
                 .binding(0)
                 .location(0)
-                .format(vk::Format::R32G32_SFLOAT)
+                .format(vk::Format::R32G32B32_SFLOAT)
                 .offset(offset_of!(Vertex, pos) as u32),
 
             vk::VertexInputAttributeDescription::default()
@@ -838,10 +855,27 @@ impl Vertex
     }
 }
 
+fn read_spirv(path: impl AsRef<Path>) -> Result<Vec<u32>, Box<dyn Error>>
+{
+    let path = path.as_ref();
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    return ash::util::read_spv(&mut Cursor::new(bytes))
+        .map_err(|e| format!("invalid SPIR-V in {}: {e}", path.display()).into());
+}
+
+fn normalize_rgb(val: &[u8; 3]) -> [f32; 3]
+{
+    let val = *val;
+    return val.map(|x| x as f32 / 255.0);
+}
+
+
 struct App
 {
     renderer: Option<Renderer>,
     window: Option<Window>,
+    keys: HashSet<KeyCode>,
+    last_frame: time::Instant
 }
 
 impl ApplicationHandler for App
@@ -876,17 +910,45 @@ impl ApplicationHandler for App
             },
             WindowEvent::RedrawRequested =>
             {
+                let dt = self.last_frame.elapsed().as_secs_f32();
+                self.last_frame = time::Instant::now();
+
                 if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window)
                 {
+                    for (key) in [KeyCode::KeyW, KeyCode::KeyS, KeyCode::KeyA, KeyCode::KeyD]
+                    {
+                        if self.keys.contains(&key)
+                        {
+                            renderer.camera.process_keyboard(key, dt);
+                        }
+                    }
+
                     if let Err(e) = renderer.draw_frame()
                     {
                         eprintln!("draw_frame failed: {e}");
                         event_loop.exit();
                         return;
                     }
+
                     window.request_redraw();
                 }
             },
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat, .. }, .. } =>
+            {
+                if state == ElementState::Pressed
+                {
+                    self.keys.insert(code);
+
+                    if code == KeyCode::Space && !repeat
+                    {
+                        unsafe { wire_frame_mode = !wire_frame_mode };
+                    }
+                }
+                else
+                {
+                    self.keys.remove(&code);
+                }
+            }
             WindowEvent::Resized(_) =>
             {
                 if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window)
@@ -897,7 +959,7 @@ impl ApplicationHandler for App
                         event_loop.exit();
                     }
                 }
-            }
+            },
             _ => (),
         }
     }
@@ -907,7 +969,7 @@ fn main() -> Result<(), Box<dyn Error>>
 {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App { renderer: None, window: None };
+    let mut app = App { renderer: None, window: None, keys: HashSet::new(), last_frame: time::Instant::now()};
     event_loop.run_app(&mut app)?;
 
     return Ok(())
